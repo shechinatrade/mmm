@@ -5,7 +5,10 @@ Optimized processor with CPU multi-threading and GPU acceleration
 import os
 import numpy as np
 import librosa
-import cupy as cp  # GPU acceleration
+try:
+    import cupy as cp  # GPU acceleration (CUDA only)
+except ImportError:
+    cp = None
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
@@ -14,15 +17,24 @@ import time
 from functools import partial
 
 # Check GPU availability
+DEVICE_TYPE = 'cpu'
 try:
     import torch
-    GPU_AVAILABLE = torch.cuda.is_available()
-    if GPU_AVAILABLE:
-        print(f"🚀 GPU Detected: {torch.cuda.get_device_name(0)}")
+    if torch.cuda.is_available():
+        GPU_AVAILABLE = True
+        DEVICE_TYPE = 'cuda'
+        print(f"🚀 GPU Detected (CUDA): {torch.cuda.get_device_name(0)}")
         print(f"   Memory: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB")
+    elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+        GPU_AVAILABLE = True
+        DEVICE_TYPE = 'mps'
+        print(f"🚀 GPU Detected (Apple Silicon MPS)")
+    else:
+        GPU_AVAILABLE = False
+        print("💻 GPU not available (No CUDA or MPS), using CPU-only mode")
 except ImportError:
     GPU_AVAILABLE = False
-    print("💻 GPU not available, using CPU-only mode")
+    print("💻 GPU not available (torch not installed), using CPU-only mode")
 
 
 class OptimizedAudioProcessor:
@@ -148,14 +160,35 @@ class OptimizedAudioProcessor:
             return librosa.stft(audio_data, n_fft=n_fft, hop_length=hop_length)
 
         try:
-            # Transfer to GPU
-            audio_gpu = cp.asarray(audio_data)
+            if DEVICE_TYPE == 'cuda' and cp is not None:
+                # Transfer to GPU using cupy
+                audio_gpu = cp.asarray(audio_data)
 
-            # GPU STFT
-            stft_gpu = cp.fft.rfft(audio_gpu, n=n_fft)
+                # GPU STFT
+                stft_gpu = cp.fft.rfft(audio_gpu, n=n_fft)
 
-            # Transfer back to CPU
-            return cp.asnumpy(stft_gpu)
+                # Transfer back to CPU
+                return cp.asnumpy(stft_gpu)
+            elif DEVICE_TYPE in ('cuda', 'mps'):
+                import torch
+                # PyTorch STFT
+                audio_tensor = torch.from_numpy(audio_data).float().to(DEVICE_TYPE)
+
+                # Create hann window
+                window = torch.hann_window(n_fft, device=DEVICE_TYPE)
+
+                # For batched STFT, input needs to be 1D or 2D
+                stft_tensor = torch.stft(
+                    audio_tensor,
+                    n_fft=n_fft,
+                    hop_length=hop_length,
+                    window=window,
+                    return_complex=True
+                )
+
+                return stft_tensor.cpu().numpy()
+            else:
+                return librosa.stft(audio_data, n_fft=n_fft, hop_length=hop_length)
         except Exception as e:
             print(f"⚠️ GPU STFT failed, falling back to CPU: {e}")
             return librosa.stft(audio_data, n_fft=n_fft, hop_length=hop_length)
@@ -188,8 +221,12 @@ class GPUAcceleratedWatermarkDetector:
         self.gpu_available = GPU_AVAILABLE
         if self.gpu_available:
             import torch
-            self.device = torch.device('cuda')
-            print(f"🚀 GPU Watermark Detector Initialized on {torch.cuda.get_device_name()}")
+            self.device = torch.device(DEVICE_TYPE)
+            if DEVICE_TYPE == 'cuda':
+                device_name = torch.cuda.get_device_name()
+            else:
+                device_name = "Apple Silicon MPS"
+            print(f"🚀 GPU Watermark Detector Initialized on {device_name}")
         else:
             self.device = None
             print("💻 GPU not available, using CPU mode")
@@ -225,8 +262,8 @@ class GPUAcceleratedWatermarkDetector:
         suspicious = high_freq_power > threshold
 
         return {
-            'detected': suspicious,
-            'confidence': float(high_freq_power / threshold) if threshold > 0 else 0.0,
+            'detected': bool(suspicious.item()),
+            'confidence': float((high_freq_power / threshold).item()) if threshold > 0 else 0.0,
             'details': ['GPU-accelerated spectral analysis']
         }
 
